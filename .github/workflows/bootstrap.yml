@@ -1,0 +1,206 @@
+name: bootstrap
+
+# 按需从 termux/termux-packages 重编译 com.narrafork.box 专用 aarch64 bootstrap
+#（PREFIX=/data/data/com.narrafork.box/files/usr，预装 proot + proot-distro），
+# 校验通过后发布为 vendor-bootstrap-* GitHub Release 资产供 build.yml / release.yml 复用。
+on:
+  workflow_dispatch:
+    inputs:
+      termux_packages_ref:
+        description: "termux/termux-packages 的分支/标签/提交（默认 master）"
+        required: false
+        default: "master"
+      release_tag:
+        description: "发布标签（留空则自动生成 vendor-bootstrap-YYYY.MM.DD）"
+        required: false
+        default: ""
+      publish_release:
+        description: "构建校验通过后是否发布为 GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 编译 com.narrafork.box aarch64 bootstrap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    outputs:
+      termux_packages_sha: ${{ steps.clone.outputs.sha }}
+      bootstrap_sha256: ${{ steps.verify.outputs.sha256 }}
+    steps:
+      - name: 释放 runner 磁盘空间（package-builder 镜像及编译产物需 ~35GB）
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/lib/android \
+            /usr/share/swift \
+            /usr/local/share/boost \
+            /usr/local/.ghcup \
+            /usr/local/share/powershell
+          df -h /
+
+      - name: 检出 termux/termux-packages
+        id: clone
+        env:
+          TP_REF: ${{ inputs.termux_packages_ref || 'master' }}
+        run: |
+          set -euo pipefail
+          if git clone --depth 1 --branch "$TP_REF" https://github.com/termux/termux-packages.git termux-packages; then
+            :
+          else
+            git clone https://github.com/termux/termux-packages.git termux-packages
+            git -C termux-packages checkout "$TP_REF"
+          fi
+          SHA="$(git -C termux-packages rev-parse HEAD)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "✓ termux/termux-packages @ $SHA"
+
+      - name: 配置包名 com.narrafork.box
+        run: |
+          set -euo pipefail
+          sed -i 's|^TERMUX_APP__PACKAGE_NAME="com.termux"|TERMUX_APP__PACKAGE_NAME="com.narrafork.box"|' \
+            termux-packages/scripts/properties.sh
+          grep -n '^TERMUX_APP__PACKAGE_NAME="com.narrafork.box"' termux-packages/scripts/properties.sh
+          # 修复上游 build-bootstraps.sh 传给 add_termux_bootstrap_second_stage_files 的未定义变量名
+          sed -i 's|add_termux_bootstrap_second_stage_files "\$package_arch"|add_termux_bootstrap_second_stage_files "$TERMUX_ARCH"|' \
+            termux-packages/scripts/build-bootstraps.sh || true
+
+      - name: 拉起 package-builder 容器并清理压缩层缓存
+        working-directory: termux-packages
+        run: |
+          set -euo pipefail
+          ./scripts/run-docker.sh true
+          sudo rm -rf /var/lib/containerd/io.containerd.content.v1.content/ || true
+          df -h /
+
+      - name: 编译 aarch64 bootstrap（含 proot-distro）
+        working-directory: termux-packages
+        run: |
+          set -euo pipefail
+          ./scripts/run-docker.sh ./scripts/build-bootstraps.sh \
+            --architectures aarch64 \
+            --add proot-distro
+
+      - name: 校验 bootstrap 前缀与内容
+        id: verify
+        run: |
+          set -euo pipefail
+          ZIP="termux-packages/bootstrap-aarch64.zip"
+          test -s "$ZIP"
+          mkdir -p out check
+          cp "$ZIP" out/bootstrap-aarch64.zip
+
+          # 校验必需文件存在
+          unzip -Z1 out/bootstrap-aarch64.zip > check/entries.txt
+          for req in SYMLINKS.txt bin/bash bin/proot bin/proot-distro; do
+            grep -qxF "$req" check/entries.txt || { echo "❌ 缺少 $req"; exit 1; }
+          done
+
+          # 校验硬编码 PREFIX 确实是 com.narrafork.box 而非 com.termux
+          unzip -qq -o out/bootstrap-aarch64.zip bin/bash bin/proot-distro -d check
+          grep -aFq '/data/data/com.narrafork.box/files/usr' check/bin/bash \
+            || { echo "❌ bin/bash 未包含 /data/data/com.narrafork.box/files/usr"; exit 1; }
+          if grep -aFq '/data/data/com.termux/files/usr' check/bin/bash; then
+            echo "❌ bin/bash 仍包含 /data/data/com.termux/files/usr"
+            exit 1
+          fi
+          grep -Fq '/data/data/com.narrafork.box/files/usr' check/bin/proot-distro \
+            || { echo "❌ bin/proot-distro 未指向 com.narrafork.box"; exit 1; }
+
+          (cd out && sha256sum bootstrap-aarch64.zip > bootstrap-aarch64.zip.sha256)
+          SHA256="$(awk '{print $1}' out/bootstrap-aarch64.zip.sha256)"
+          SIZE="$(stat -c %s out/bootstrap-aarch64.zip)"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "✓ bootstrap-aarch64.zip 校验通过 (${SIZE} bytes, sha256=${SHA256})"
+
+      - name: 上传 bootstrap 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: termux-bootstrap-aarch64
+          path: |
+            out/bootstrap-aarch64.zip
+            out/bootstrap-aarch64.zip.sha256
+          retention-days: 14
+
+  publish:
+    name: 发布 vendor-bootstrap Release
+    needs: build
+    if: ${{ inputs.publish_release != false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载 bootstrap 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: termux-bootstrap-aarch64
+          path: out/
+
+      - name: 发布 GitHub Release（不覆盖 Latest）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+          TP_SHA: ${{ needs.build.outputs.termux_packages_sha }}
+          SHA256: ${{ needs.build.outputs.bootstrap_sha256 }}
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum -c bootstrap-aarch64.zip.sha256)
+
+          if [ -n "$CUSTOM_TAG" ]; then
+            TAG="$CUSTOM_TAG"
+          else
+            BASE="vendor-bootstrap-$(date -u +%Y.%m.%d)"
+            TAG="$BASE"
+            REV=2
+            while gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; do
+              TAG="${BASE}-r${REV}"
+              REV=$((REV + 1))
+            done
+          fi
+
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/bootstrap-aarch64.zip"
+          NOTES=$(cat <<EOF
+          供 CI 构建 NarraFork Box（\`com.narrafork.box\`）使用的自定义 Termux aarch64 bootstrap（含 \`proot\` + \`proot-distro\`）。
+
+          - \`termux/termux-packages\`: \`${TP_SHA}\`
+          - \`PREFIX\`: \`/data/data/com.narrafork.box/files/usr\`
+          - \`sha256\`: \`${SHA256}\`
+
+          更新 \`package.json\`：
+          \`\`\`json
+          "termuxBootstrap": {
+          	"version": "${TAG}",
+          	"sha256": "${SHA256}",
+          	"downloadUrl": "${URL}"
+          }
+          \`\`\`
+          EOF
+          )
+
+          gh release create "$TAG" \
+            -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            out/bootstrap-aarch64.zip \
+            out/bootstrap-aarch64.zip.sha256 \
+            --title "vendor: termux bootstrap aarch64 (${TAG#vendor-bootstrap-})" \
+            --notes "$NOTES" \
+            --latest=false
+
+          {
+            echo "### 已发布 \`${TAG}\`"
+            echo ""
+            echo '```json'
+            echo '"termuxBootstrap": {'
+            echo "  \"version\": \"${TAG}\","
+            echo "  \"sha256\": \"${SHA256}\","
+            echo "  \"downloadUrl\": \"${URL}\""
+            echo '}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
