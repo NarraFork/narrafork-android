@@ -19,7 +19,9 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, statSync, 
 import { basename, join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "..");
-const MAIN_REPO = resolve(ROOT, "../narrafork");
+const MAIN_REPO = existsSync(resolve(ROOT, "../NarraFork"))
+	? resolve(ROOT, "../NarraFork")
+	: resolve(ROOT, "../narrafork");
 const OUT_DIR = join(ROOT, "rootfs", "overlays", "opt", "narrafork");
 const PLATFORM = "linux-arm64";
 
@@ -53,9 +55,8 @@ function writeMeta(meta: Record<string, unknown>) {
 
 // ── 远程获取模式（CI）─────────────────────────────────────────────────────────
 // 版本、sha512 与下载地址固定在 package.json 的 narraforkBinary 字段，保证可复现、
-// 可审计；下载后强制校验 sha512。sha512 为 base64 编码（与 update server 元数据格式一致）。
-// 下载地址目前是本仓 GitHub Release 的固定资产（vendor-narrafork-<version> tag）——
-// update server 只下发 zstd 增量补丁，完整二进制的公开下载端点尚未开放。
+// 可审计；下载后强制校验 sha512。sha512 为 base64 编码（与主仓发布元数据格式一致）。
+// 默认直接从主仓 NarraFork/NarraFork GitHub Release 拉取 linux-arm64 二进制。
 if (flag("from-url")) {
 	const pkg = JSON.parse(await Bun.file(join(ROOT, "package.json")).text()) as {
 		narraforkBinary?: { version?: string; sha512?: string; downloadUrl?: string };

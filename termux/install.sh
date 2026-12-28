@@ -18,7 +18,7 @@ set -euo pipefail
 # ── 可配置项（也可被同名环境变量覆盖）─────────────────────────────────────────
 CONTAINER_NAME="${NARRAFORK_CONTAINER:-narrafork}"
 MIRROR="${NARRAFORK_TERMUX_MIRROR:-}"          # tuna/ustc/bfsu/official，默认读 mirrors.json
-ROOTFS_VERSION="${NARRAFORK_ROOTFS_VERSION:-0.1.0}"
+ROOTFS_VERSION="${NARRAFORK_ROOTFS_VERSION:-0.2.0}"
 # 预构建 rootfs 包的下发地址（占位：实际由发布流程托管，可用 --local 完全离线绕过）。
 ROOTFS_URL="${NARRAFORK_ROOTFS_URL:-}"
 PORT="${PORT:-7778}"

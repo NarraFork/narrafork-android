@@ -64,32 +64,43 @@ if (dryRun) {
 	process.exit(0);
 }
 
-if (!Bun.which("podman")) {
-	console.error("❌ 需要 podman（本机交叉构建 linux/arm64 依赖它 + qemu binfmt）。");
+const runtimeOverride = process.env.CONTAINER_RUNTIME?.trim();
+const RUNTIME = runtimeOverride || (Bun.which("podman") ? "podman" : Bun.which("docker") ? "docker" : "");
+if (!RUNTIME || !Bun.which(RUNTIME)) {
+	console.error("❌ 需要 podman 或 docker（本机交叉构建 linux/arm64 依赖它 + qemu binfmt）。");
 	process.exit(1);
 }
 
 mkdirSync(DIST, { recursive: true });
 
 // 1. 构建镜像（含 overlays 与二进制）
-run(["podman", "build", "--platform", "linux/arm64", "-t", IMAGE, "rootfs"]);
+run([RUNTIME, "build", "--platform", "linux/arm64", "-t", IMAGE, "rootfs"]);
 
 // 2. 从镜像创建容器并导出扁平 rootfs，管道进 gzip（避免把整包读进内存）。
-run(["podman", "rm", "-f", CONTAINER], { allowFailure: true });
-run(["podman", "create", "--name", CONTAINER, "--arch", "arm64", IMAGE, "true"]);
+run([RUNTIME, "rm", "-f", CONTAINER], { allowFailure: true });
+const createArgs =
+	RUNTIME === "podman"
+		? [RUNTIME, "create", "--name", CONTAINER, "--arch", "arm64", IMAGE, "true"]
+		: [RUNTIME, "create", "--name", CONTAINER, "--platform", "linux/arm64", IMAGE, "true"];
+run(createArgs);
 
 console.log(`→ 导出并压缩 → ${BUNDLE}`);
 {
-	const exporter = Bun.spawn(["podman", "export", CONTAINER], { stdout: "pipe" });
+	const exporter = Bun.spawn([RUNTIME, "export", CONTAINER], { stdout: "pipe" });
 	const gz = Bun.spawn(["gzip", "-9", "-c"], { stdin: exporter.stdout, stdout: Bun.file(BUNDLE) });
 	const [exCode, gzCode] = await Promise.all([exporter.exited, gz.exited]);
 	if (exCode !== 0 || gzCode !== 0) throw new Error(`导出/压缩失败 export=${exCode} gzip=${gzCode}`);
 }
-run(["podman", "rm", "-f", CONTAINER], { allowFailure: true });
+run([RUNTIME, "rm", "-f", CONTAINER], { allowFailure: true });
 
 // 3. sha256 + manifest
 const digest = await sha256(BUNDLE);
 writeFileSync(SHA_FILE, `${digest}  ${BUNDLE.split("/").pop()}\n`);
+
+const binaryInfoPath = join(BIN_DIR, "binary-info.json");
+const binaryInfo = existsSync(binaryInfoPath)
+	? (JSON.parse(await Bun.file(binaryInfoPath).text()) as Record<string, unknown>)
+	: undefined;
 
 const manifest = {
 	name: "narrafork-android-rootfs",
@@ -102,6 +113,7 @@ const manifest = {
 	sizeBytes: statSync(BUNDLE).size,
 	sha256File: `${BUNDLE.split("/").pop()}.sha256`,
 	includedBinaries: binaries,
+	...(binaryInfo ? { narraforkBinary: binaryInfo } : {}),
 	packages: ["ca-certificates", "git", "bash", "dtach", "ripgrep", "sqlite3", "procps", "curl", "less", "tar", "xz-utils", "grep"],
 	tools: ["narrafork-start", "narrafork-mirror"],
 	runtime: { android: true, proot: true, defaultHost: "0.0.0.0", defaultPort: 7778, localContainers: false },

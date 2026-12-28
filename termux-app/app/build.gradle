@@ -17,7 +17,10 @@ android {
 
     compileSdkVersion project.properties.compileSdkVersion.toInteger()
     ndkVersion = System.getenv("JITPACK_NDK_VERSION") ?: project.properties.ndkVersion
-    def appVersionName = System.getenv("TERMUX_APP_VERSION_NAME") ?: ""
+    def rootPkgFile = new File(rootDir.parentFile, "package.json")
+    def rootPkg = rootPkgFile.exists() ? new groovy.json.JsonSlurper().parse(rootPkgFile) : [:]
+    def appVersionName = System.getenv("TERMUX_APP_VERSION_NAME") ?: (rootPkg?.version ?: "0.2.0")
+    def appVersionCode = (System.getenv("TERMUX_APP_VERSION_CODE") ?: "119").toInteger()
     def apkVersionTag = System.getenv("TERMUX_APK_VERSION_TAG") ?: ""
     def splitAPKsForDebugBuilds = System.getenv("TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS") ?: "1"
     def splitAPKsForReleaseBuilds = System.getenv("TERMUX_SPLIT_APKS_FOR_RELEASE_BUILDS") ?: "0" // F-Droid does not support split APKs #1904
@@ -44,10 +47,9 @@ android {
         applicationId "com.narrafork.box"
         minSdkVersion project.properties.minSdkVersion.toInteger()
         targetSdkVersion project.properties.targetSdkVersion.toInteger()
-        versionCode 118
-        versionName "0.118.0"
+        versionCode appVersionCode
+        versionName appVersionName
 
-        if (appVersionName) versionName = appVersionName
         validateVersionName(versionName)
 
         buildConfigField "String", "TERMUX_PACKAGE_VARIANT", "\"" + project.ext.packageVariant + "\"" // Used by TermuxApplication class
@@ -117,17 +119,6 @@ android {
             signingConfig signingConfigs.debug
         }
     }
-}
-
-// NarraFork: release 构建前校验签名环境变量，缺失时给出明确错误而非 apksigner 的密码报错。
-tasks.matching { it.name in ['assembleRelease', 'packageRelease', 'bundleRelease'] }.configureEach {
-    doFirst {
-        if (!System.getenv("NARRAFORK_STORE_PASSWORD")) {
-            throw new GradleException("缺少 NARRAFORK_STORE_PASSWORD / NARRAFORK_KEY_PASSWORD 环境变量（NarraFork Box 签名密码，CI 走 repository secret）")
-        }
-    }
-}
-    }
 
     compileOptions {
         // Flag to enable support for the new language APIs
@@ -176,6 +167,29 @@ tasks.matching { it.name in ['assembleRelease', 'packageRelease', 'bundleRelease
     }
 }
 
+// NarraFork: release 构建前校验签名密钥库与密码环境变量，缺失时给出明确错误而非 apksigner 的密码报错。
+tasks.matching { it.name in ['assembleRelease', 'packageRelease', 'bundleRelease'] }.configureEach {
+    doFirst {
+        if (!file('narrafork-release.jks').exists()) {
+            throw new GradleException("缺少 app/narrafork-release.jks（CI 由 NARRAFORK_KEYSTORE_BASE64 解码生成）")
+        }
+        if (!System.getenv("NARRAFORK_STORE_PASSWORD") || !System.getenv("NARRAFORK_KEY_PASSWORD")) {
+            throw new GradleException("缺少 NARRAFORK_STORE_PASSWORD / NARRAFORK_KEY_PASSWORD 环境变量（NarraFork Box 签名密码，CI 走 repository secret）")
+        }
+    }
+}
+
+// NarraFork: 打包 APK 前校验内嵌 rootfs 资产就位，避免静默产出缺少 rootfs 的坏包。
+tasks.matching { it.name in ['assembleDebug', 'assembleRelease', 'packageDebug', 'packageRelease', 'bundleRelease'] }.configureEach {
+    doFirst {
+        if (project.findProperty("skipRootfsCheck") == "true") return
+        def rootfs = file("src/main/assets/narrafork-rootfs-arm64.bin")
+        if (!rootfs.exists() || rootfs.length() < 10_000_000L) {
+            throw new GradleException("缺少内嵌 rootfs 资产: ${rootfs}（先构建 rootfs 并拷贝为 narrafork-rootfs-arm64.bin）")
+        }
+    }
+}
+
 dependencies {
     testImplementation "junit:junit:4.13.2"
     testImplementation "org.robolectric:robolectric:4.10"
@@ -195,7 +209,7 @@ def validateVersionName(String versionName) {
         throw new GradleException("The versionName '"  + versionName + "' is not a valid version as per semantic version '2.0.0' spec in the format 'major.minor.patch(-prerelease)(+buildmetadata)'. https://semver.org/spec/v2.0.0.html.")
 }
 
-def downloadBootstrap(String arch, String expectedChecksum, String version) {
+def downloadBootstrap(String arch, String expectedChecksum, String remoteUrl) {
     def digest = java.security.MessageDigest.getInstance("SHA-256")
 
     def localUrl = "src/main/cpp/bootstrap-" + arch + ".zip"
@@ -203,10 +217,14 @@ def downloadBootstrap(String arch, String expectedChecksum, String version) {
     if (file.exists()) {
         def buffer = new byte[8192]
         def input = new FileInputStream(file)
-        while (true) {
-            def readBytes = input.read(buffer)
-            if (readBytes < 0) break
-            digest.update(buffer, 0, readBytes)
+        try {
+            while (true) {
+                def readBytes = input.read(buffer)
+                if (readBytes < 0) break
+                digest.update(buffer, 0, readBytes)
+            }
+        } finally {
+            input.close()
         }
         def checksum = new BigInteger(1, digest.digest()).toString(16)
         while (checksum.length() < 64) { checksum = "0" + checksum }
@@ -218,7 +236,10 @@ def downloadBootstrap(String arch, String expectedChecksum, String version) {
         }
     }
 
-    def remoteUrl = "https://github.com/termux/termux-packages/releases/download/bootstrap-" + version + "/bootstrap-" + arch + ".zip"
+    if (!remoteUrl) {
+        throw new GradleException("缺少自定义 bootstrap（" + localUrl + "），且未配置 termuxBootstrap.downloadUrl / NARRAFORK_BOOTSTRAP_URL")
+    }
+
     logger.quiet("Downloading " + remoteUrl + " ...")
 
     file.parentFile.mkdirs()
@@ -227,12 +248,15 @@ def downloadBootstrap(String arch, String expectedChecksum, String version) {
     def connection = new URL(remoteUrl).openConnection()
     connection.setInstanceFollowRedirects(true)
     def digestStream = new java.security.DigestInputStream(connection.inputStream, digest)
-    out << digestStream
-    out.close()
+    try {
+        out << digestStream
+    } finally {
+        out.close()
+    }
 
     def checksum = new BigInteger(1, digest.digest()).toString(16)
     while (checksum.length() < 64) { checksum = "0" + checksum }
-    if (checksum != expectedChecksum) {
+    if (expectedChecksum && checksum != expectedChecksum) {
         file.delete()
         throw new GradleException("Wrong checksum for " + remoteUrl + ": expected: " + expectedChecksum + ", actual: " + checksum)
     }
@@ -250,20 +274,17 @@ task downloadBootstraps() {
     doLast {
         def packageVariant = project.ext.packageVariant
         if (packageVariant == "apt-android-7") {
-            def version = "2026.02.12-r1" + "%2B" + "apt.android-7"
             // NarraFork: 自建 bootstrap（PREFIX=/data/data/com.narrafork.box，含 proot + proot-distro），
-            // 由 ../termux-packages 的 build-bootstraps.sh 以新包名重编译产出。
-            // 校验和必须与本地文件一致，否则 downloadBootstrap 会删掉它并去下载官方 com.termux 版本。
-            downloadBootstrap("aarch64", "46ab8ffaa4968fb74ffa0a96f6c7dd1349deabc5a53538630a9895623cc12e3d", version)
-            // 其余架构故意不下载：官方 bootstrap 的 $PREFIX 硬编码为 /data/data/com.termux，
-            // 与本应用包名 com.narrafork.box 不匹配，装上会因 PREFIX 错误而无法启动。
-            // NarraFork Box 只发布 arm64；要支持别的架构须用 build-bootstraps.sh 同样重编译一份。
-        } else if (packageVariant == "apt-android-5") {
-            def version = "2022.04.28-r6" + "+" + packageVariant
-            downloadBootstrap("aarch64", "913609d439415c828c5640be1b0561467e539cb1c7080662decaaca2fb4820e7", version)
-            downloadBootstrap("arm", "26bfb45304c946170db69108e5eb6e3641aad751406ce106c80df80cad2eccf8", version)
-            downloadBootstrap("i686", "46dcfeb5eef67ba765498db9fe4c50dc4690805139aa0dd141a9d8ee0693cd27", version)
-            downloadBootstrap("x86_64", "615b590679ee6cd885b7fd2ff9473c845e920f9b422f790bb158c63fe42b8481", version)
+            // 由 .github/workflows/bootstrap.yml 或 termux-packages build-bootstraps.sh 产出并托管在本仓 Release。
+            // 绝不回落到官方 com.termux bootstrap（$PREFIX 硬编码不匹配，装上必崩）。
+            def rootPkgFile = new File(rootDir.parentFile, "package.json")
+            def rootPkg = rootPkgFile.exists() ? new groovy.json.JsonSlurper().parse(rootPkgFile) : [:]
+            def bootstrapSha256 = System.getenv("NARRAFORK_BOOTSTRAP_SHA256")
+                ?: (rootPkg?.termuxBootstrap?.sha256 ?: "bd9da9c60693e2ea7acf2419b2f40b7e31706d4fdba390b5933eb26fed776e69")
+            def bootstrapUrl = System.getenv("NARRAFORK_BOOTSTRAP_URL")
+                ?: (rootPkg?.termuxBootstrap?.downloadUrl ?: "")
+            downloadBootstrap("aarch64", bootstrapSha256, bootstrapUrl)
+            // 其余架构故意不下载：NarraFork Box 只发布 arm64。
         } else {
             throw new GradleException("Unsupported TERMUX_PACKAGE_VARIANT \"" + packageVariant + "\"")
         }
@@ -272,6 +293,7 @@ task downloadBootstraps() {
 
 afterEvaluate {
     android.applicationVariants.all { variant ->
+        variant.preBuildProvider.get().dependsOn(downloadBootstraps)
         variant.javaCompileProvider.get().dependsOn(downloadBootstraps)
     }
 }

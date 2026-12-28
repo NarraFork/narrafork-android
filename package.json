@@ -1,18 +1,25 @@
 {
 	"name": "narrafork-android",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "即开即用的 NarraFork Android 运行环境（Termux + proot Debian 12）",
 	"type": "module",
 	"private": true,
 	"narraforkBinary": {
-		"version": "0.8.0",
-		"sha512": "TADUbIYTDvYnb0oOyeP0WtNnKfBW2qvNmXMH6K94zhsnJCPRQ+bNte+//WPomrJZcLI65X06wjOxczP1ECYtHA==",
-		"downloadUrl": "https://github.com/NarraFork/narrafork-android/releases/download/vendor-narrafork-0.8.0/narrafork-0.8.0-linux-arm64"
+		"version": "0.11.0",
+		"sha512": "ulGJSazLWyVnqJ2DDRj6K9vlHE7W9iZ+HNQeGvjHoRzXiN+Z09I8s0NkpEOcg8WUDmfamsqGNBxak5+lLo4cEg==",
+		"downloadUrl": "https://github.com/NarraFork/NarraFork/releases/download/v0.11.0/narrafork-0.11.0-linux-arm64"
+	},
+	"termuxBootstrap": {
+		"version": "vendor-bootstrap-2026.12.28",
+		"sha256": "bd9da9c60693e2ea7acf2419b2f40b7e31706d4fdba390b5933eb26fed776e69",
+		"downloadUrl": "https://github.com/NarraFork/narrafork-android/releases/download/vendor-bootstrap-2026.12.28/bootstrap-aarch64.zip"
 	},
 	"scripts": {
 		"build:binary": "bun scripts/build-binary.ts",
 		"build:rootfs": "bun scripts/build-rootfs.ts",
+		"fetch:bootstrap": "bun scripts/fetch-bootstrap.ts",
 		"build": "bun scripts/build-binary.ts && bun scripts/build-rootfs.ts",
-		"verify": "bash tests/verify-rootfs.sh"
+		"verify": "bash tests/verify-rootfs.sh",
+		"verify:apk": "bash tests/verify-apk.sh"
 	}
 }

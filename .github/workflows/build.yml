@@ -4,6 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
   rootfs:
@@ -19,8 +27,7 @@ jobs:
         with:
           platforms: arm64
 
-      # 从本仓 vendor Release 拉取固定版本的 narrafork linux-arm64 二进制
-      #（sha512 强制校验；版本/sha512/下载地址固定在 package.json 的 narraforkBinary 字段）
+      # 从 package.json narraforkBinary 固定的 URL 下载 narrafork linux-arm64 二进制并强制校验 sha512
       - name: 获取 narrafork 二进制
         run: bun scripts/build-binary.ts --from-url
 
@@ -30,9 +37,91 @@ jobs:
       - name: 解包冒烟测试
         run: bash tests/verify-rootfs.sh
 
-      - name: 上传构建产物
+      - name: 上传 rootfs 产物
         uses: actions/upload-artifact@v4
         with:
           name: narrafork-android-rootfs
           path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  apk:
+    name: 构建并校验 arm64 APK
+    needs: rootfs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: 安装 Android SDK（API 36 + NDK 29）
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1)"
+          [ -n "$SDKMANAGER" ] || { echo "❌ 未找到 sdkmanager（ANDROID_HOME=$ANDROID_HOME）"; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;29.0.14206865"
+
+      - name: 下载 rootfs 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: narrafork-android-rootfs
+          path: dist/
+
+      - name: 置入 rootfs 资产并获取自定义 bootstrap
+        run: |
+          set -euo pipefail
+          ROOTFS="$(ls -1t dist/narrafork-android-rootfs-*-arm64.tar.gz | head -n1)"
+          mkdir -p termux-app/app/src/main/assets
+          cp "$ROOTFS" termux-app/app/src/main/assets/narrafork-rootfs-arm64.bin
+          bun scripts/fetch-bootstrap.ts
+
+      - name: 构建并校验 APK
+        env:
+          NARRAFORK_KEYSTORE_BASE64: ${{ secrets.NARRAFORK_KEYSTORE_BASE64 }}
+          NARRAFORK_STORE_PASSWORD: ${{ secrets.NARRAFORK_STORE_PASSWORD }}
+          NARRAFORK_KEY_PASSWORD: ${{ secrets.NARRAFORK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VERSION="$(bun -e 'console.log(JSON.parse(await Bun.file("package.json").text()).version)')"
+          export TERMUX_APP_VERSION_NAME="$VERSION"
+
+          if [ -n "${NARRAFORK_KEYSTORE_BASE64:-}" ] && [ -n "${NARRAFORK_STORE_PASSWORD:-}" ] && [ -n "${NARRAFORK_KEY_PASSWORD:-}" ]; then
+            printf '%s' "$NARRAFORK_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > termux-app/app/narrafork-release.jks
+            trap 'rm -f termux-app/app/narrafork-release.jks' EXIT
+            (cd termux-app && ./gradlew :app:assembleRelease --no-daemon)
+            BUILT_APK="$(ls -1t termux-app/app/build/outputs/apk/release/*_universal.apk | head -n1)"
+            OUT_APK="dist/narrafork-box-${VERSION}-arm64.apk"
+            cp "$BUILT_APK" "$OUT_APK"
+            (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
+            bash tests/verify-apk.sh "$OUT_APK" --release
+          else
+            echo "→ 无签名 secret（如 fork PR），改为构建 debug APK 验证编译与打包"
+            export TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS=0
+            (cd termux-app && ./gradlew :app:assembleDebug --no-daemon)
+            BUILT_APK="$(ls -1t termux-app/app/build/outputs/apk/debug/*_universal.apk | head -n1)"
+            OUT_APK="dist/narrafork-box-${VERSION}-arm64-debug.apk"
+            cp "$BUILT_APK" "$OUT_APK"
+            (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
+            bash tests/verify-apk.sh "$OUT_APK"
+          fi
+
+      - name: 上传 APK 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: narrafork-box-apk
+          path: |
+            dist/narrafork-box-*.apk
+            dist/narrafork-box-*.apk.sha256
+          if-no-files-found: error
           retention-days: 14

@@ -55,13 +55,26 @@ NarraFork 自更新**不会覆盖**当前二进制，而是把新版并列放到
 ## 本机构建（开发）
 
 ```bash
-bun scripts/build-binary.ts      # 把主仓最新 linux-arm64 二进制放入 overlays（--build 强制重建）
-bun scripts/build-rootfs.ts      # podman 交叉构建 arm64 rootfs → dist/*.tar.gz + .sha256 + manifest
-bash tests/verify-rootfs.sh      # 解包冒烟：工具齐全、ELF 魔数、镜像切换、选二进制逻辑
+bun scripts/build-binary.ts --from-url   # 拉取 package.json 固定的 narrafork linux-arm64 二进制并校验 sha512
+bun scripts/build-rootfs.ts              # podman/docker 交叉构建 arm64 rootfs → dist/*.tar.gz + .sha256 + manifest
+bash tests/verify-rootfs.sh              # 解包冒烟：工具齐全、ELF 魔数、镜像切换、选二进制逻辑
+
+# 构建独立 APK（NarraFork Box，com.narrafork.box）
+bun scripts/fetch-bootstrap.ts           # 拉取并校验 com.narrafork.box 专用 bootstrap-aarch64.zip
+cp dist/narrafork-android-rootfs-*-arm64.tar.gz termux-app/app/src/main/assets/narrafork-rootfs-arm64.bin
+(cd termux-app && ./gradlew :app:assembleRelease)
+bash tests/verify-apk.sh dist/narrafork-box-*-arm64.apk --release
 ```
 
+## CI 与发布（GitHub Actions）
+
+- [`.github/workflows/build.yml`](.github/workflows/build.yml)：push / PR 自动构建 arm64 rootfs + APK 并跑冒烟校验（主分支有签名 secret 时产出 release 签名包，fork PR 自动回落 debug 校验）
+- [`.github/workflows/release.yml`](.github/workflows/release.yml)：推送 `v*` 标签（需与 `package.json` `version` 一致）后构建并发布 GitHub Release（含正式签名 APK、独立 rootfs 与 `SHA256SUMS`）
+- [`.github/workflows/bootstrap.yml`](.github/workflows/bootstrap.yml)：手动触发，从 `termux/termux-packages` 重编译 `com.narrafork.box` 专用 bootstrap（含 `proot` + `proot-distro`）并发布到 `vendor-bootstrap-*` Release
+
 构建产物在 `dist/`：
-- `narrafork-android-rootfs-<ver>-arm64.tar.gz`（约 100–150MB）
+- `narrafork-box-<ver>-arm64.apk`（及 `.sha256`）
+- `narrafork-android-rootfs-<ver>-arm64.tar.gz`（约 100–200MB）
 - `….sha256`（安装时校验）
 - `…-arm64.json`（manifest）
 
