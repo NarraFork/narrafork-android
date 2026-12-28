@@ -18,6 +18,10 @@ on:
         description: "构建校验通过后是否发布为 GitHub Release"
         type: boolean
         default: true
+      use_cache:
+        description: "是否启用 .deb / sysroot 增量缓存（断点和二次编译加速）"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -62,6 +66,18 @@ jobs:
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "✓ termux/termux-packages @ $SHA"
 
+      - name: 恢复 .deb 与 sysroot 增量缓存
+        if: ${{ inputs.use_cache != false }}
+        id: restore-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            termux-packages/output
+            termux-packages/.bootstrap-cache
+          key: termux-bootstrap-v1-com.narrafork.box-aarch64-${{ steps.clone.outputs.sha }}-${{ github.run_id }}
+          restore-keys: |
+            termux-bootstrap-v1-com.narrafork.box-aarch64-${{ steps.clone.outputs.sha }}-
+
       - name: 配置包名 com.narrafork.box
         run: |
           set -euo pipefail
@@ -72,21 +88,95 @@ jobs:
           sed -i 's|add_termux_bootstrap_second_stage_files "\$package_arch"|add_termux_bootstrap_second_stage_files "$TERMUX_ARCH"|' \
             termux-packages/scripts/build-bootstraps.sh || true
 
-      - name: 拉起 package-builder 容器并清理压缩层缓存
+      - name: 拉起 package-builder 容器并注入 Gradle 镜像与缓存
         working-directory: termux-packages
         run: |
           set -euo pipefail
           ./scripts/run-docker.sh true
           sudo rm -rf /var/lib/containerd/io.containerd.content.v1.content/ || true
+
+          # 注入 Gradle init 脚本：将 Maven Central 重定向到 Google 官方镜像，避免云端 runner 撞 HTTP 429
+          mkdir -p .bootstrap-cache
+          cat > .bootstrap-cache/maven-mirror.gradle <<'GRADLE_INIT'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+          gradle.allprojects { proj ->
+              proj.buildscript {
+                  repositories.all { repo ->
+                      if (repo instanceof MavenArtifactRepository) {
+                          def url = repo.url.toString()
+                          if (url.startsWith("https://repo.maven.apache.org/maven2") || url.startsWith("https://repo1.maven.org/maven2")) {
+                              proj.logger.lifecycle("Redirecting buildscript Maven Central (${url}) -> Google mirror")
+                              repo.url = proj.uri("https://maven-central.storage-download.googleapis.com/maven2")
+                          }
+                      }
+                  }
+              }
+              proj.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def url = repo.url.toString()
+                      if (url.startsWith("https://repo.maven.apache.org/maven2") || url.startsWith("https://repo1.maven.org/maven2")) {
+                          proj.logger.lifecycle("Redirecting project Maven Central (${url}) -> Google mirror")
+                          repo.url = proj.uri("https://maven-central.storage-download.googleapis.com/maven2")
+                      }
+                  }
+              }
+          }
+          GRADLE_INIT
+
+          ./scripts/run-docker.sh bash -lc '
+            set -euo pipefail
+            mkdir -p "$HOME/.gradle/init.d"
+            cp /home/builder/termux-packages/.bootstrap-cache/maven-mirror.gradle "$HOME/.gradle/init.d/maven-mirror.gradle"
+
+            if [ -f /home/builder/termux-packages/.bootstrap-cache/data-overlay.tar ]; then
+              echo "→ 恢复缓存的 /data/data sysroot 与 .built-packages 标记…"
+              tar -xf /home/builder/termux-packages/.bootstrap-cache/data-overlay.tar -C /
+              echo "✓ 已恢复 $(ls -1 /data/data/.built-packages 2>/dev/null | wc -l) 个已编包标记"
+            fi
+          '
           df -h /
 
-      - name: 编译 aarch64 bootstrap（含 proot-distro）
+      - name: 优先编 termux-am（30s 快速验证 Gradle 与 Maven 镜像）
+        working-directory: termux-packages
+        run: |
+          set -euo pipefail
+          ./scripts/run-docker.sh ./build-package.sh -a aarch64 termux-am
+
+      - name: 编译完整 aarch64 bootstrap（含 proot-distro）
         working-directory: termux-packages
         run: |
           set -euo pipefail
           ./scripts/run-docker.sh ./scripts/build-bootstraps.sh \
             --architectures aarch64 \
             --add proot-distro
+
+      - name: 打包 /data 增量缓存状态
+        if: ${{ always() && inputs.use_cache != false }}
+        working-directory: termux-packages
+        run: |
+          set -euo pipefail
+          mkdir -p .bootstrap-cache
+          ./scripts/run-docker.sh bash -lc '
+            set -euo pipefail
+            paths=()
+            [ -f /data/TERMUX_ARCH ] && paths+=("data/TERMUX_ARCH")
+            [ -d /data/data/.built-packages ] && paths+=("data/data/.built-packages")
+            [ -d /data/data/com.narrafork.box ] && paths+=("data/data/com.narrafork.box")
+            if [ "${#paths[@]}" -gt 0 ]; then
+              tar -cf /home/builder/termux-packages/.bootstrap-cache/data-overlay.tar -C / "${paths[@]}"
+              ls -lh /home/builder/termux-packages/.bootstrap-cache/data-overlay.tar
+            fi
+          ' || true
+
+      - name: 保存 .deb 与 sysroot 增量缓存
+        if: ${{ always() && inputs.use_cache != false }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            termux-packages/output
+            termux-packages/.bootstrap-cache
+          key: termux-bootstrap-v1-com.narrafork.box-aarch64-${{ steps.clone.outputs.sha }}-${{ github.run_id }}
 
       - name: 校验 bootstrap 前缀与内容
         id: verify
