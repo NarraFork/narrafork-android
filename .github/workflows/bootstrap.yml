@@ -22,6 +22,10 @@ on:
         description: "是否启用 .deb / sysroot 增量缓存（断点和二次编译加速）"
         type: boolean
         default: true
+      repack_only:
+        description: "仅用已缓存的 output/*.deb 重新打包并发布（跳过源码编译与 Docker）"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +40,7 @@ jobs:
       bootstrap_sha256: ${{ steps.verify.outputs.sha256 }}
     steps:
       - name: 释放 runner 磁盘空间（package-builder 镜像及编译产物需 ~35GB）
+        if: ${{ inputs.repack_only != true }}
         run: |
           set -euo pipefail
           df -h /
@@ -66,7 +71,7 @@ jobs:
           echo "✓ termux/termux-packages @ $SHA"
 
       - name: 恢复 .deb 与 sysroot 增量缓存
-        if: ${{ inputs.use_cache != false }}
+        if: ${{ inputs.use_cache != false || inputs.repack_only == true }}
         id: restore-cache
         uses: actions/cache/restore@v4
         with:
@@ -77,7 +82,7 @@ jobs:
           restore-keys: |
             termux-bootstrap-v1-com.narrafork.box-aarch64-${{ steps.clone.outputs.sha }}-
 
-      - name: 配置包名 com.narrafork.box
+      - name: 配置包名 com.narrafork.box 并适配 AppArmor 输出目录
         run: |
           set -euo pipefail
           sed -i 's|^TERMUX_APP__PACKAGE_NAME="com.termux"|TERMUX_APP__PACKAGE_NAME="com.narrafork.box"|' \
@@ -86,11 +91,17 @@ jobs:
           # 修复上游 build-bootstraps.sh 传给 add_termux_bootstrap_second_stage_files 的未定义变量名
           sed -i 's|add_termux_bootstrap_second_stage_files "\$package_arch"|add_termux_bootstrap_second_stage_files "$TERMUX_ARCH"|' \
             termux-packages/scripts/build-bootstraps.sh || true
+          # 容器 AppArmor 只允许写 output/**，将生成的 bootstrap zip 输出到 output/
+          sed -i 's|TERMUX_PACKAGES_DIRECTORY="/home/builder/termux-packages"|TERMUX_PACKAGES_DIRECTORY="$TERMUX_SCRIPTDIR"|' \
+            termux-packages/scripts/build-bootstraps.sh
+          sed -i 's|mv -f "${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip" "$TERMUX_PACKAGES_DIRECTORY/"|mv -f "${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip" "$TERMUX_BUILT_DEBS_DIRECTORY/"|' \
+            termux-packages/scripts/build-bootstraps.sh
           # nano-editor.org 偶发连接超时，改走稳定的 GNU kernel.org 镜像（校验和一致）
           sed -i 's|https://nano-editor.org/dist/latest/|https://mirrors.kernel.org/gnu/nano/|g' \
             termux-packages/packages/nano/build.sh || true
 
       - name: 拉起 package-builder 容器并注入 Gradle 镜像与缓存
+        if: ${{ inputs.repack_only != true }}
         working-directory: termux-packages
         run: |
           set -euo pipefail
@@ -140,12 +151,14 @@ jobs:
           df -h /
 
       - name: 优先编 termux-am（30s 快速验证 Gradle 与 Maven 镜像）
+        if: ${{ inputs.repack_only != true }}
         working-directory: termux-packages
         run: |
           set -euo pipefail
           ./scripts/run-docker.sh ./build-package.sh -a aarch64 termux-am
 
       - name: 编译完整 aarch64 bootstrap（含 proot-distro）
+        if: ${{ inputs.repack_only != true }}
         working-directory: termux-packages
         run: |
           set -euo pipefail
@@ -153,26 +166,44 @@ jobs:
             --architectures aarch64 \
             --add proot-distro
 
-      - name: 打包 /data 增量缓存状态
-        if: ${{ always() && inputs.use_cache != false }}
+      - name: 仅从已缓存 output/*.deb 打包 bootstrap（repack_only）
+        if: ${{ inputs.repack_only == true }}
+        working-directory: termux-packages
+        run: |
+          set -euo pipefail
+          DEB_COUNT="$(ls -1 output/*.deb 2>/dev/null | wc -l)"
+          echo "→ 已恢复 ${DEB_COUNT} 个缓存 .deb 包"
+          [ "$DEB_COUNT" -gt 20 ] || { echo "❌ 缓存中 .deb 数量异常（${DEB_COUNT}），无法 repack"; exit 1; }
+          # 仅跳过 build_package 和 /data 标记，完整执行原脚本的 extract_debs + second_stage + create_bootstrap_archive
+          sed -i \
+            -e 's|termux_step_handle_buildarch|:|' \
+            -e 's|build_package "\$TERMUX_ARCH" "\$package_name"|:|' \
+            scripts/build-bootstraps.sh
+          bash ./scripts/build-bootstraps.sh --architectures aarch64 --add proot-distro
+
+      - name: 打包 /data 增量缓存状态（经 stdout 管道在宿主机落盘，绕过容器 AppArmor）
+        if: ${{ always() && inputs.use_cache != false && inputs.repack_only != true }}
         working-directory: termux-packages
         run: |
           set -euo pipefail
           mkdir -p .bootstrap-cache
-          ./scripts/run-docker.sh bash -lc '
+          if ./scripts/run-docker.sh bash -lc '
             set -euo pipefail
             paths=()
             [ -f /data/TERMUX_ARCH ] && paths+=("data/TERMUX_ARCH")
             [ -d /data/data/.built-packages ] && paths+=("data/data/.built-packages")
             [ -d /data/data/com.narrafork.box ] && paths+=("data/data/com.narrafork.box")
-            if [ "${#paths[@]}" -gt 0 ]; then
-              tar -cf /home/builder/termux-packages/.bootstrap-cache/data-overlay.tar -C / "${paths[@]}"
-              ls -lh /home/builder/termux-packages/.bootstrap-cache/data-overlay.tar
-            fi
-          ' || true
+            [ "${#paths[@]}" -gt 0 ] || exit 1
+            tar -cf - -C / "${paths[@]}"
+          ' > .bootstrap-cache/data-overlay.tar.tmp; then
+            mv .bootstrap-cache/data-overlay.tar.tmp .bootstrap-cache/data-overlay.tar
+            ls -lh .bootstrap-cache/data-overlay.tar
+          else
+            rm -f .bootstrap-cache/data-overlay.tar.tmp
+          fi
 
       - name: 保存 .deb 与 sysroot 增量缓存
-        if: ${{ always() && inputs.use_cache != false }}
+        if: ${{ always() && inputs.use_cache != false && inputs.repack_only != true }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -184,7 +215,7 @@ jobs:
         id: verify
         run: |
           set -euo pipefail
-          ZIP="termux-packages/bootstrap-aarch64.zip"
+          ZIP="termux-packages/output/bootstrap-aarch64.zip"
           test -s "$ZIP"
           mkdir -p out check
           cp "$ZIP" out/bootstrap-aarch64.zip
