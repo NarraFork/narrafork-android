@@ -176,7 +176,7 @@ jobs:
           [ "$DEB_COUNT" -gt 20 ] || { echo "❌ 缓存中 .deb 数量异常（${DEB_COUNT}），无法 repack"; exit 1; }
           # 仅跳过 build_package 和 /data 标记，完整执行原脚本的 extract_debs + second_stage + create_bootstrap_archive
           sed -i \
-            -e 's|termux_step_handle_buildarch|:|' \
+            -e 's|^[[:space:]]*termux_step_handle_buildarch$|		:|' \
             -e 's|build_package "\$TERMUX_ARCH" "\$package_name"|:|' \
             scripts/build-bootstraps.sh
           bash ./scripts/build-bootstraps.sh --architectures aarch64 --add proot-distro
