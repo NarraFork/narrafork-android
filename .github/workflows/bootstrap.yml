@@ -56,12 +56,11 @@ jobs:
           TP_REF: ${{ inputs.termux_packages_ref || 'master' }}
         run: |
           set -euo pipefail
-          if git clone --depth 1 --branch "$TP_REF" https://github.com/termux/termux-packages.git termux-packages; then
-            :
-          else
-            git clone https://github.com/termux/termux-packages.git termux-packages
-            git -C termux-packages checkout "$TP_REF"
-          fi
+          mkdir -p termux-packages
+          git -C termux-packages init -q
+          git -C termux-packages remote add origin https://github.com/termux/termux-packages.git
+          git -C termux-packages fetch --depth 1 origin "$TP_REF"
+          git -C termux-packages checkout -q FETCH_HEAD
           SHA="$(git -C termux-packages rev-parse HEAD)"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "✓ termux/termux-packages @ $SHA"
@@ -87,6 +86,9 @@ jobs:
           # 修复上游 build-bootstraps.sh 传给 add_termux_bootstrap_second_stage_files 的未定义变量名
           sed -i 's|add_termux_bootstrap_second_stage_files "\$package_arch"|add_termux_bootstrap_second_stage_files "$TERMUX_ARCH"|' \
             termux-packages/scripts/build-bootstraps.sh || true
+          # nano-editor.org 偶发连接超时，改走稳定的 GNU kernel.org 镜像（校验和一致）
+          sed -i 's|https://nano-editor.org/dist/latest/|https://mirrors.kernel.org/gnu/nano/|g' \
+            termux-packages/packages/nano/build.sh || true
 
       - name: 拉起 package-builder 容器并注入 Gradle 镜像与缓存
         working-directory: termux-packages
