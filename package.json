@@ -1,6 +1,6 @@
 {
 	"name": "narrafork-android",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"description": "即开即用的 NarraFork Android 运行环境（Termux + proot Debian 12）",
 	"type": "module",
 	"private": true,

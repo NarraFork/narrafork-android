@@ -19,8 +19,8 @@ android {
     ndkVersion = System.getenv("JITPACK_NDK_VERSION") ?: project.properties.ndkVersion
     def rootPkgFile = new File(rootDir.parentFile, "package.json")
     def rootPkg = rootPkgFile.exists() ? new groovy.json.JsonSlurper().parse(rootPkgFile) : [:]
-    def appVersionName = System.getenv("TERMUX_APP_VERSION_NAME") ?: (rootPkg?.version ?: "0.2.0")
-    def appVersionCode = (System.getenv("TERMUX_APP_VERSION_CODE") ?: "119").toInteger()
+    def appVersionName = System.getenv("TERMUX_APP_VERSION_NAME") ?: (rootPkg?.version ?: "0.2.1")
+    def appVersionCode = (System.getenv("TERMUX_APP_VERSION_CODE") ?: "120").toInteger()
     def apkVersionTag = System.getenv("TERMUX_APK_VERSION_TAG") ?: ""
     def splitAPKsForDebugBuilds = System.getenv("TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS") ?: "1"
     def splitAPKsForReleaseBuilds = System.getenv("TERMUX_SPLIT_APKS_FOR_RELEASE_BUILDS") ?: "0" // F-Droid does not support split APKs #1904
