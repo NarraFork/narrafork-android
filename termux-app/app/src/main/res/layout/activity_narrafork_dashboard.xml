@@ -41,11 +41,48 @@
             android:textSize="15sp" />
     </LinearLayout>
 
+    <!-- Android 12+ 子进程数量限制提示卡片（仅在未关闭限制时显示） -->
+    <LinearLayout
+        android:id="@+id/nf_phantom_card"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:layout_marginTop="14dp"
+        android:padding="12dp"
+        android:background="#FF1E1A12"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/nf_phantom_title"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="⚠ Android 子进程数量限制未关闭"
+            android:textColor="#FFE3B341"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/nf_phantom_desc"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="#FFC9D1D9"
+            android:textSize="12sp"
+            android:lineSpacingMultiplier="1.15" />
+
+        <Button
+            android:id="@+id/nf_btn_phantom_jump"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="前往关闭子进程限制" />
+    </LinearLayout>
+
     <!-- 端口配置 -->
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="22dp"
+        android:layout_marginTop="18dp"
         android:text="端口"
         android:textColor="#FF8B949E"
         android:textSize="13sp" />

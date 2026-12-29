@@ -91,6 +91,9 @@ jobs:
           cp "$ROOTFS" termux-app/app/src/main/assets/narrafork-rootfs-arm64.bin
           bun scripts/fetch-bootstrap.ts
 
+      - name: 运行 NarraFork 单元测试
+        run: (cd termux-app && ./gradlew :app:testDebugUnitTest --tests "com.termux.app.narrafork.*" --no-daemon)
+
       - name: 构建正式签名 APK 并校验
         env:
           NARRAFORK_KEYSTORE_BASE64: ${{ secrets.NARRAFORK_KEYSTORE_BASE64 }}

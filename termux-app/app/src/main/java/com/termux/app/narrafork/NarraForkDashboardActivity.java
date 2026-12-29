@@ -1,5 +1,8 @@
 package com.termux.app.narrafork;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -11,8 +14,10 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 
 import com.termux.R;
@@ -29,6 +34,9 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
 
     private TextView statusDot;
     private TextView statusText;
+    private View phantomCard;
+    private TextView phantomDesc;
+    private Button btnPhantomJump;
     private EditText portInput;
     private Button btnToggle;
     private Button btnOpen;
@@ -36,6 +44,15 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
     private Button btnBackup;
     private ScrollView logScroll;
     private TextView logView;
+
+    @Nullable
+    private NarraForkPhantomProcess.Status lastPhantomStatus;
+    @Nullable
+    private Boolean lastDevOptionsEnabled;
+    private boolean phantomPromptShown = false;
+    private boolean pendingAutoOpenAfterPrompt = false;
+    @Nullable
+    private AlertDialog phantomPromptDialog;
 
     /**
      * 本次进入应用是否已经自动跳过 WebView。
@@ -46,9 +63,9 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
     private boolean autoOpenDone = false;
 
     /**
-     * 用户是否已主动跳到别的界面（备份/恢复、终端…）。
+     * 用户是否已主动跳到别的界面（备份/恢复、终端、系统设置…）。
      *
-     * 自动启动要等服务就绪（可能几十秒），这期间用户完全可能自己点进「备份/恢复」。
+     * 自动启动要等服务就绪（可能几十秒），这期间用户完全可能自己点进「备份/恢复」或去系统设置关限制。
      * 如果那时仍然无条件跳 WebView，就会把用户正在操作的界面抢掉。
      */
     private boolean userNavigatedAway = false;
@@ -69,6 +86,9 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
 
         statusDot = findViewById(R.id.nf_status_dot);
         statusText = findViewById(R.id.nf_status_text);
+        phantomCard = findViewById(R.id.nf_phantom_card);
+        phantomDesc = findViewById(R.id.nf_phantom_desc);
+        btnPhantomJump = findViewById(R.id.nf_btn_phantom_jump);
         portInput = findViewById(R.id.nf_port_input);
         btnToggle = findViewById(R.id.nf_btn_toggle);
         btnOpen = findViewById(R.id.nf_btn_open);
@@ -90,6 +110,7 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
             }
         });
 
+        btnPhantomJump.setOnClickListener(v -> onPhantomJumpClicked());
         btnToggle.setOnClickListener(v -> onToggle());
         btnOpen.setOnClickListener(v -> openWebView());
         btnTerminal.setOnClickListener(v -> {
@@ -111,6 +132,11 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
         if (!fromLauncher) {
             userNavigatedAway = true; // 抑制自动跳转，留在面板
             appendLog("已进入控制面板（不会自动跳转）");
+        }
+
+        refreshPhantomProcessState();
+        if (fromLauncher) {
+            maybeShowPhantomLaunchPrompt();
         }
 
         // 首启：先确保 Termux bootstrap 已解包，再做 NarraFork 自己的安装。
@@ -147,6 +173,7 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        refreshPhantomProcessState();
         handler.post(healthPoller);
     }
 
@@ -154,6 +181,217 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
     protected void onPause() {
         super.onPause();
         handler.removeCallbacks(healthPoller);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        handler.removeCallbacksAndMessages(null);
+        dismissPhantomDialog();
+    }
+
+    // ── Android 子进程数量限制检测与跳转 ────────────────────────────────────
+
+    private void refreshPhantomProcessState() {
+        NarraForkPhantomProcess.Status status = NarraForkPhantomProcess.getStatus(this);
+        boolean devEnabled = NarraForkPhantomProcess.isDeveloperOptionsEnabled(this);
+        boolean hasSwitch = NarraForkPhantomProcess.hasDeveloperOptionsSwitch();
+
+        if (status == NarraForkPhantomProcess.Status.RESTRICTED) {
+            phantomCard.setVisibility(View.VISIBLE);
+            if (hasSwitch && devEnabled) {
+                phantomDesc.setText("系统可能会终止后台子进程（Signal 9）。检测到已开启开发者选项，点击可直接跳转并定位到「停用子进程限制」，打开开关后返回即可。");
+                btnPhantomJump.setText("前往关闭子进程限制");
+            } else if (hasSwitch) {
+                phantomDesc.setText("系统可能会终止后台子进程（Signal 9）。请先开启开发者选项，再跳转打开「停用子进程限制」；若已开启也可直接尝试跳转。");
+                btnPhantomJump.setText("去关闭子进程限制");
+            } else {
+                phantomDesc.setText("Android 12 默认限制子进程数量（Signal 9），部分机型开发者选项无此开关，可能需要通过 ADB 解除。");
+                btnPhantomJump.setText("跳转设置 / 查看 ADB 命令");
+            }
+            if (Boolean.FALSE.equals(lastDevOptionsEnabled) && devEnabled && hasSwitch) {
+                appendLog("✓ 已检测到开发者选项已开启，点击上方按钮可直达「停用子进程限制」");
+            }
+        } else {
+            phantomCard.setVisibility(View.GONE);
+            dismissPhantomDialog();
+            if (lastPhantomStatus == NarraForkPhantomProcess.Status.RESTRICTED
+                && status == NarraForkPhantomProcess.Status.DISABLED) {
+                appendLog("✓ 已检测到 Android 子进程数量限制已关闭");
+            }
+        }
+
+        lastPhantomStatus = status;
+        lastDevOptionsEnabled = devEnabled;
+    }
+
+    private void onPhantomJumpClicked() {
+        userNavigatedAway = true;
+        pendingAutoOpenAfterPrompt = false;
+
+        boolean devEnabled = NarraForkPhantomProcess.isDeveloperOptionsEnabled(this);
+        boolean hasSwitch = NarraForkPhantomProcess.hasDeveloperOptionsSwitch();
+        if (hasSwitch && devEnabled) {
+            jumpToDisableChildProcessRestriction();
+        } else if (hasSwitch) {
+            showDevOptionsGuideDialog(false);
+        } else {
+            showAndroid12PhantomDialog(false);
+        }
+    }
+
+    private void maybeShowPhantomLaunchPrompt() {
+        if (phantomPromptShown) return;
+        if (lastPhantomStatus != NarraForkPhantomProcess.Status.RESTRICTED) return;
+        if (NarraForkPhantomProcess.isLaunchPromptDismissed(this)) return;
+        phantomPromptShown = true;
+
+        boolean devEnabled = NarraForkPhantomProcess.isDeveloperOptionsEnabled(this);
+        boolean hasSwitch = NarraForkPhantomProcess.hasDeveloperOptionsSwitch();
+        if (hasSwitch && devEnabled) {
+            dismissPhantomDialog();
+            phantomPromptDialog = new AlertDialog.Builder(this)
+                .setTitle("建议关闭 Android 子进程限制")
+                .setMessage("当前设备开启了 Android 子进程数量限制，NarraFork 运行时可能被系统直接终止（Signal 9）。\n\n"
+                    + "检测到已开启「开发者选项」，点击「前往关闭」将直接跳转并滚动定位到「停用子进程限制」，打开开关后按返回即可。")
+                .setPositiveButton("前往关闭", (d, w) -> {
+                    userNavigatedAway = true;
+                    pendingAutoOpenAfterPrompt = false;
+                    jumpToDisableChildProcessRestriction();
+                })
+                .setNegativeButton("暂不提示", (d, w) -> {
+                    NarraForkPhantomProcess.setLaunchPromptDismissed(this, true);
+                    resumeAutoOpenIfPending();
+                })
+                .setOnCancelListener(d -> resumeAutoOpenIfPending())
+                .show();
+        } else if (hasSwitch) {
+            showDevOptionsGuideDialog(true);
+        } else {
+            showAndroid12PhantomDialog(true);
+        }
+    }
+
+    private void showDevOptionsGuideDialog(boolean isLaunchPrompt) {
+        dismissPhantomDialog();
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+            .setTitle(isLaunchPrompt ? "建议关闭 Android 子进程限制" : "关闭 Android 子进程限制")
+            .setMessage("当前设备开启了 Android 子进程数量限制，NarraFork 运行时可能被系统终止（Signal 9）。\n\n"
+                + "未检测到「开发者选项」处于开启状态：\n"
+                + "1. 点「先开启开发者选项」进入「关于手机」，连续点击「版本号」7 次；\n"
+                + "2. 返回本页面后即可一键跳转并定位到「停用子进程限制」。\n\n"
+                + "若您已开启开发者选项（部分定制系统不对外暴露开启状态），可直接点「直接跳转开发者选项」。")
+            .setPositiveButton("直接跳转开发者选项", (d, w) -> {
+                userNavigatedAway = true;
+                pendingAutoOpenAfterPrompt = false;
+                jumpToDisableChildProcessRestriction();
+            })
+            .setNeutralButton("先开启开发者选项", (d, w) -> {
+                userNavigatedAway = true;
+                pendingAutoOpenAfterPrompt = false;
+                openDeviceInfoForDevOptions();
+            });
+
+        if (isLaunchPrompt) {
+            builder.setNegativeButton("暂不提示", (d, w) -> {
+                NarraForkPhantomProcess.setLaunchPromptDismissed(this, true);
+                resumeAutoOpenIfPending();
+            });
+            builder.setOnCancelListener(d -> resumeAutoOpenIfPending());
+        } else {
+            builder.setNegativeButton("取消", null);
+        }
+        phantomPromptDialog = builder.show();
+    }
+
+    private void showAndroid12PhantomDialog(boolean isLaunchPrompt) {
+        dismissPhantomDialog();
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+            .setTitle(isLaunchPrompt ? "建议关闭 Android 子进程限制" : "Android 12 子进程数量限制")
+            .setMessage("Android 12 默认限制后台子进程数量，超出时 NarraFork 可能被系统结束（Signal 9）。\n\n"
+                + "部分 Android 12 机型在开发者选项中提供「停用子进程限制」开关；若无此开关，可连接电脑通过 ADB 执行：\n\n"
+                + NarraForkPhantomProcess.ADB_COMMANDS)
+            .setPositiveButton("尝试跳转开发者选项", (d, w) -> {
+                userNavigatedAway = true;
+                pendingAutoOpenAfterPrompt = false;
+                jumpToDisableChildProcessRestriction();
+            })
+            .setNeutralButton("复制 ADB 命令", (d, w) -> {
+                copyAdbCommands();
+                if (isLaunchPrompt) resumeAutoOpenIfPending();
+            });
+
+        if (isLaunchPrompt) {
+            builder.setNegativeButton("暂不提示", (d, w) -> {
+                NarraForkPhantomProcess.setLaunchPromptDismissed(this, true);
+                resumeAutoOpenIfPending();
+            });
+            builder.setOnCancelListener(d -> resumeAutoOpenIfPending());
+        } else {
+            builder.setNegativeButton("关闭", null);
+        }
+        phantomPromptDialog = builder.show();
+    }
+
+    private void jumpToDisableChildProcessRestriction() {
+        NarraForkPhantomProcess.JumpResult result =
+            NarraForkPhantomProcess.openDisableChildProcessRestriction(this);
+        switch (result) {
+            case OPENED_DEV_OPTIONS_HIGHLIGHTED:
+                appendLog("→ 已跳转开发者选项并定位「停用子进程限制」（部分机型名为「禁用子进程限制」），打开开关后返回即可");
+                break;
+            case OPENED_DEV_OPTIONS:
+                appendLog("→ 已打开开发者选项，请手动向下找到并打开「停用子进程限制」后返回");
+                break;
+            case OPENED_DEVICE_INFO:
+                appendLog("→ 无法直达开发者选项，已打开「关于手机」：请连续点击版本号 7 次开启开发者选项后再回来");
+                break;
+            case OPENED_SETTINGS:
+                appendLog("→ 已打开系统设置，请进入「开发者选项」并打开「停用子进程限制」");
+                break;
+            case FAILED:
+                appendLog("✗ 无法自动打开系统设置，请手动前往：设置 → 开发者选项 → 停用子进程限制");
+                break;
+        }
+    }
+
+    private void openDeviceInfoForDevOptions() {
+        boolean opened = NarraForkPhantomProcess.openDeviceInfoSettings(this);
+        if (opened) {
+            appendLog("→ 已打开「关于手机」：请连续点击「版本号」7 次开启开发者选项，然后按返回键回到此处即可一键跳转");
+        } else {
+            appendLog("✗ 无法自动打开「关于手机」，请手动在系统设置中开启开发者选项");
+        }
+    }
+
+    private void copyAdbCommands() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("NarraFork ADB", NarraForkPhantomProcess.ADB_COMMANDS));
+            Toast.makeText(this, "已复制 ADB 命令", Toast.LENGTH_SHORT).show();
+            appendLog("✓ 已复制解除子进程限制的 ADB 命令到剪贴板");
+        }
+    }
+
+    private boolean isPhantomDialogShowing() {
+        return phantomPromptDialog != null && phantomPromptDialog.isShowing();
+    }
+
+    private void dismissPhantomDialog() {
+        if (phantomPromptDialog != null) {
+            if (phantomPromptDialog.isShowing()) {
+                phantomPromptDialog.dismiss();
+            }
+            phantomPromptDialog = null;
+        }
+    }
+
+    private void resumeAutoOpenIfPending() {
+        if (pendingAutoOpenAfterPrompt && !userNavigatedAway && !isFinishing()) {
+            pendingAutoOpenAfterPrompt = false;
+            appendLog("正在打开界面…");
+            openWebView();
+        }
     }
 
     /**
@@ -203,10 +441,15 @@ public final class NarraForkDashboardActivity extends AppCompatActivity {
             runOnUiThread(() -> {
                 refreshStatus();
                 if (ready) {
-                    // 等待期间用户可能已经自己点进了别的界面（例如「备份/恢复」或终端）。
+                    // 等待期间用户可能已经自己点进了别的界面（例如「备份/恢复」、终端或系统设置）。
                     // 这时把他弹进 WebView 是在抢焦点、打断操作，所以只记录不跳转。
                     if (userNavigatedAway) {
                         appendLog("✓ 已就绪（" + secs + "s）");
+                        return;
+                    }
+                    if (isPhantomDialogShowing()) {
+                        pendingAutoOpenAfterPrompt = true;
+                        appendLog("✓ 已就绪（" + secs + "s），等待确认子进程限制提示…");
                         return;
                     }
                     appendLog("✓ 已就绪（" + secs + "s），正在打开界面…");

@@ -141,6 +141,11 @@ android {
     testOptions {
         unitTests {
             includeAndroidResources = true
+            all {
+                // 避免 Robolectric 运行时直连 repo1.maven.org 拉取 android-all-instrumented 触发云 IP HTTP 429 限流
+                systemProperty 'robolectric.dependency.repo.id', 'google-maven-central'
+                systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'
+            }
         }
     }
 
